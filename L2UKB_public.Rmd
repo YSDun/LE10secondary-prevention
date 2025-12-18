@@ -1,0 +1,1266 @@
+
+```{r import packages}
+library("lubridate")
+library("fmsb")
+library("ukbtools")
+library("data.table")
+library("Hmisc")
+library("dplyr")
+#library("h2o")
+library("readxl")
+library("purrr")
+library("readr")
+library("msm")
+library("elect") 
+library("mice")
+library("MatchThem")
+library("MatchIt")
+library("timeROC")
+library("survival")
+library("survivalROC")
+library("pROC")
+library("survminer")
+library("table1")
+library("boot")
+library("knitr")
+library("ezcox")
+library("rms")
+library("survival")
+library("survminer")
+library("forestplot")
+library("stringr")
+library("grid")
+library("checkmate")
+library("abind")
+library("colourpicker")
+library("cmprsk")
+library("riskRegression")
+library("pec")
+library ("car")
+library("autoReg")
+library("epiR")
+
+#install.packages("pkgbuild")
+pkgbuild::check_build_tools(debug = TRUE)
+#install.packages("h2o")
+#install.packages("lubridate")
+#install.packages("devtools")
+#install.packages("lubridate")
+#install.packages("ukbtools")
+#install.packages("data.table")
+#install.packages("Hmisc")
+#install.packages("dplyr")
+#install.packages("readxl")
+#install.packages("purrr")
+#install.packages("readr")
+#install.packages("msm")
+#install.packages("elect")
+#install.packages("mice")
+#install.packages("MatchThem")
+#install.packages("MatchIt")
+#install.packages("timeROC")
+#install.packages("survivalROC")
+#install.packages("pROC")
+#install.packages("survminer")
+#install.packages("ggplot2")
+#install.packages("skimr")
+library(skimr)
+library(devtools)
+library("lubridate")
+library("ukbtools")
+library("data.table")
+library("Hmisc")
+library("dplyr")
+#library("h2o")
+library("readxl")
+library("purrr")
+library("readr")
+library("msm")
+library("elect")
+library("mice")
+library("MatchThem")
+library("MatchIt")
+library("timeROC")
+library("survival")
+library("survivalROC")
+library("pROC")
+library("survminer")
+
+```
+
+
+```{r upload data}
+# data_sample <- fread("file_name.csv", sep = ',', header = TRUE)
+# names(data_sample) <- paste0("f.", names(data_sample))
+# names(data_sample) <- gsub("-", ".", names(data_sample))
+# names(data_sample)[names(data_sample) == "f.eid"] <- "eid"
+# windows()
+```
+
+```{r cox regression fitting was used to obtain the scoring coefficient}
+data <- data %>%
+  mutate(
+    age_group = case_when(
+      age < 60 ~ "<60 years", # Reference
+      age >= 60 ~ "≥60 years" 
+      ),
+    age_group = factor(
+      age_group,
+      levels = c("<60 years", "≥60 years")
+      ),
+    sex = factor(
+      sex,
+      levels = c(1,0),
+      labels = c("Male", "Female")
+      ),
+    ethnicity = case_when(
+      ethnicity_cat == "White" ~ "White",
+      ethnicity_cat == "Asian" |
+        ethnicity_cat == "Black" |
+        ethnicity_cat == "Mixed" |
+        ethnicity_cat == "Other ethnicity" ~ "Non-white"
+      ),
+    ethnicity = factor(
+      ethnicity,
+      levels = c("Non-white", "White")
+      ),
+    education = factor(
+      education_cat,
+      levels = c("No qualifications", "CSEs or O levels/GCSEs or equivalent", "A levels/AS levels or equivalent", "Other professional qualifications", "NVQ or HND or HNC or equivalent", "College or University degree")
+      ),
+    income = factor(
+      income_cat,
+      levels = c("<18,000", "18,000-30,999", "31,000-51,999", "52,000-100,000", ">100,000")
+      ),
+    family_history_CVD = factor(
+      family_history_CVD,
+      levels = c(0,1),
+      labels = c("No","Yes")
+    )
+    )
+
+res.cox <- coxph(Surv(time, status) ~ age + sex + TDI + ethnicity +
+                 education + income + family_history_CVD +
+                 physical_activity_score + sedentary_score + alcohol_score + smoke_score + HDI_score +
+                 sleep_score + BMI_score + BL_score + BG_score + BP_score
+                 , data = data)
+test.ph <- cox.zph(res.cox)
+test.ph
+
+res.cox <- coxph(Surv(time, status) ~ strata(age_group) + sex + TDI +
+                 ethnicity + education + income + family_history_CVD +
+                 physical_activity_score + sedentary_score + alcohol_score + smoke_score + HDI_score +
+                 sleep_score + BMI_score + BL_score + BG_score + BP_score, data = data)
+summary_cox <- summary(res.cox)
+beta <- exp(-summary_cox$coefficients[, "coef"])
+variables <- c("physical_activity_score", "sedentary_score", "alcohol_score", "smoke_score", "HDI_score", "sleep_score", "BMI_score", "BL_score", "BG_score", "BP_score")
+beta_df <- data.frame(Variable = names(beta[variables]), Value = beta[variables])
+
+
+# save into file
+
+
+beta_indices <- match(variables, names(data_exp))
+beta_values <- beta[beta_indices]  
+beta_sum <- sum(sapply(variables, function(var) beta[var]))
+data$total_score <- rowSums(sapply(variables, function(var) beta[var] * data[[var]])) / beta_sum
+
+data <- data %>%
+  dplyr::mutate(
+    CVH_level = case_when(
+        total_score < 60 ~ "Low CVH", # Reference
+        total_score >= 60 & total_score < 80 ~ "Moderate CVH",
+        total_score >= 80 ~ "High CVH"
+      ),
+      CVH_level = factor(
+        CVH_level,
+        levels = c("Low CVH", "Moderate CVH", "High CVH")
+      )
+  )
+
+```
+
+
+```{r Calculate the thousand-person years, km curve, and RD}
+library(survival)
+library(dplyr)
+library(survminer)
+library(fmsb)
+# library(epitools)
+
+fun_calculate_1000PYs <- function(data) {
+  data <- data %>%
+    rowwise() %>%
+    dplyr::mutate(
+      result0 = list(prop.test(events, total_PYs, p = c(0.5), alternative = "two.sided", conf.level = 0.95)),
+      ci = list(result0[["conf.int"]]),
+      PYs_CI = paste("(", round(ci[[1]] * 1000, 1), " to ", round(ci[[2]] * 1000, 1), ")", sep = ""),
+      PYs = round((events / total_PYs) * 1000, 1),
+      `pyears (95% CI)` = paste0(PYs, " ", PYs_CI)
+    ) %>%
+    dplyr::select(CVH_level, events, total_PYs, PYs, `events/n`, `pyears (95% CI)`)
+  return(data)
+}
+
+
+extract_ird_to_df <- function(ird_list) {
+  df <- data.frame(
+    comparison = character(),
+    estimate = numeric(),
+    conf.int.lower = numeric(),
+    conf.int.upper = numeric(),
+    p.value = numeric(),
+    stringsAsFactors = FALSE
+  )
+  
+  for (comparison in names(ird_list)) {
+    estimate <- round(ird_list[[comparison]]$estimate, 2)
+    conf.int <- ird_list[[comparison]]$conf.int
+    conf.int.lower = round(conf.int[1], 2)
+    conf.int.upper = round(conf.int[2], 2)
+    est.ci <- paste(estimate, " (", conf.int.lower, ", ", conf.int.upper, ")")
+    p.value <- ird_list[[comparison]]$p.value
+    
+    df <- rbind(df, data.frame(
+      comparison = comparison,
+      estimate = estimate,
+      conf.int.lower = conf.int[1],
+      conf.int.upper = conf.int[2],
+      est.ci = est.ci,
+      p.value = p.value,
+      stringsAsFactors = FALSE
+    ))
+  }
+  
+  return(df)
+}
+
+
+analyze_survival <- function(data, output_dir,type) {
+  sur.diff <- survdiff(Surv(time, status) ~ CVH_level, data = data)
+  print(sur.diff)
+  
+  km <- survfit(Surv(time, status == 1) ~ CVH_level, data = data)
+  summary_km <- summary(km)
+  table(data$status)
+  
+  table(data$status)
+  data <- data %>%
+  mutate(
+      CVH_level = factor(
+        CVH_level, 
+        levels = c("Low CVH", "Moderate CVH", "High CVH")
+        )
+      )
+  E <- data.frame(  
+    CVH_level = levels(data$CVH_level),  
+    events = summary_km$table[, "events", drop = FALSE],
+    n = summary_km$n
+  )
+  E$`events/n` <- paste(E$events, "/", E$n)
+
+  TPY <- data %>%
+    dplyr::group_by(CVH_level) %>%
+    dplyr::summarise(total_PYs = sum(time, na.rm = TRUE))
+  PY <- merge(E, TPY, by = "CVH_level", all = TRUE)
+  PY <- PY %>%
+    arrange(factor(CVH_level, levels = c("Low CVH", "Moderate CVH", "High CVH")))
+  PY$`events/n` <- E$`events/n`
+  
+  result <- fun_calculate_1000PYs(PY)
+  write.csv(result, file.path(output_dir,paste0(type, "1000py.csv")), row.names = FALSE)
+  
+ 
+  custom_colors <- c("#FF3700", "#FFC125", "#66CD00")
+  p <- ggsurvplot(km,
+                  pval = TRUE,
+                  pval.coord = c(0, 0.75),
+                  pval.method = FALSE,
+                  pval.method.size = 5,
+                  pval.method.coord = c(0, 0.8),
+                  conf.int = TRUE,
+                  risk.table = TRUE,
+                  risk.table.height = 0.25,
+                  risk.table.col = "strata",
+                  risk.table.y.text.col = TRUE,
+                  risk.table.y.text = FALSE,
+                  risk.table.title = "Number at risk",
+                  fontsize = 5,
+                  palette = custom_colors,
+                  title = type,
+                  legend.title = "CVH level",
+                  legend.labs = c("Low CVH", "Moderate CVH", "High CVH"),
+                  legend = "right",
+                  surv.median.line = "hv",
+                  xlab = "years",
+                  ylab = "Survival probability",
+                  break.x.by = 4,
+                  break.y.by = 0.1,
+                  xlim = c(0, 16),
+                  ylim = c(0.7, 1)
+  )
+  print(p)
+
+  
+  
+  res.cox <- coxph(formula = Surv(time, status) ~ CVH_level, data = data)
+  summary(res.cox, extend = FALSE)
+  cox_model_pyears <- pyears(res.cox, scale = 1)
+  summary(cox_model_pyears, rate = TRUE, ci.r = TRUE)
+  
+  ird_list <- list()
+  levels <- unique(data$CVH_level)
+  
+  for (i in 1:(length(levels) - 1)) {
+    for (j in (i + 1):length(levels)) {
+      level_i <- levels[i]
+      level_j <- levels[j]
+      
+      cox_IRD <- ratedifference(
+        cox_model_pyears$event[level_i], 
+        cox_model_pyears$event[level_j], 
+        cox_model_pyears$pyears[level_i], 
+        cox_model_pyears$pyears[level_j], 
+        CRC = TRUE, 
+        conf.level = 0.95
+      )
+      
+      ird_estimate_per_1000 <- cox_IRD$estimate * 1000
+      ird_conf_int_per_1000 <- cox_IRD$conf.int * 1000
+      ird_p_value <- cox_IRD$p.value
+      
+      ird_list[[paste(level_i, "vs", level_j)]] <- list(
+        estimate = ird_estimate_per_1000,
+        conf.int = ird_conf_int_per_1000,
+        p.value = ird_p_value
+      )
+    }
+  }
+  
+  ird_df <- extract_ird_to_df(ird_list)
+  print(ird_df)
+  write.csv(ird_df, file.path(output_dir,paste0(type, "RD.csv")), row.names = FALSE)
+}
+```
+
+
+```{r Cox proportional hazards model——choose outcome}
+# choose different outcomes
+# choose different datasets (1.total 2.data devided by risk number)
+
+
+```
+
+
+```{r Univariate Cox proportional hazards model}
+library(grid)
+library(checkmate)
+library(abind)
+library(ezcox)
+library(rms)
+library(survival)
+library(survminer)
+#install.packages("tableone")
+library(tableone)
+#install.packages("forestplot")
+library(forestplot)
+library(stringr)
+##Cox univariate analysis
+results <- ezcox(data, time="time", status="status", covariates=c("age","sex","ethnicity","education","income","TDI","family_history_CVD","physical_activity_score","smoke_score","HDI_score","sleep_score","BMI_score","BL_score","BG_score","BP_score","alcohol_score","sedentary_score"))
+results$p.value <- round(results$p.value,digits=3)
+results$p.value <- ifelse(results$p.value<0.001,"<0.001",results$p.value)
+results <- results %>% 
+  #across(where(is.numeric),round,digits=2)
+  mutate(`HR (95%CI)`=paste0(HR," (",lower_95,"to",upper_95,")")
+         ) %>% 
+  dplyr::select(Variable,`HR (95%CI)`,p.value)
+table(data$CVD_mortality)
+data
+knitr::kable(results)
+# save into file
+
+```
+
+
+```{r Draw and save the Cox regression forest figure}
+#' 
+#'
+#' @param model 
+#' @param data 
+#' @param main 
+#' @param file 
+#' @param width 
+#' @param height 
+#' @param dpi 
+#' @param cpositions 
+#' @param fontsize 
+#' @param refLabel 
+#' @param noDigits 
+#' @param ... 
+#' @return 
+#' 
+#' @examples
+#' 
+plot_cox_forest <- function(model, 
+                           data, 
+                           main = "Hazard ratio (95% CI)",
+                           file = NULL,
+                           width = 10,
+                           height = 7,
+                           units = "in", 
+                           dpi = 300,
+                           cpositions = c(0.05, 0.15, 0.40),
+                           fontsize = 0.6,
+                           refLabel = "reference",
+                           noDigits = 3,
+                           ...) {
+  
+  
+  if (!requireNamespace("survminer", quietly = TRUE)) {
+    stop("please download survminer package：install.packages('survminer')")
+  }
+  
+  
+  p <- survminer::ggforest(
+    model = model,
+    data = data,
+    main = main,
+    cpositions = cpositions,
+    fontsize = fontsize,
+    refLabel = refLabel,
+    noDigits = noDigits,
+    ...
+  )
+  
+  
+  if (!is.null(file)) {
+    
+    dir.create(dirname(file), showWarnings = FALSE, recursive = TRUE)
+    
+    
+    ggplot2::ggsave(
+      filename = file,
+      plot = p,
+      device = "pdf",
+      width = width,
+      height = height,
+      units = units,
+      dpi = dpi,
+      useDingbats = FALSE  
+    )
+    message("save to：", normalizePath(file))
+    invisible(p)  
+  } else {
+    return(p) 
+  }
+}
+```
+
+
+```{r Multivariate Cox proportional hazards model}
+res.cox <- coxph(Surv(time,status)~age_group+sex+TDI+ethnicity+education+income+family_history_CVD+physical_activity_score+smoke_score+HDI_score+sleep_score+BMI_score+BL_score+BG_score+BP_score + sedentary_score+alcohol_score, data=data)
+plot_cox_forest(
+  model = res.cox,
+  data = data,
+  file = file.path(output_dir, "file_name.pdf"), 
+  fontsize = 0.6,
+  width = 14,
+  height = 8.5
+)
+
+res.cox <- coxph(Surv(time,status)~age+sex+TDI+ethnicity+education+income+family_history_CVD+CVH_level, data=data)
+plot_cox_forest(
+  model = res.cox,
+  data = data,
+  file = file.path(output_dir, "file_name.pdf"),  
+  fontsize = 0.6,
+  width = 14,
+  height = 8.5
+)
+```
+
+
+```{r Competitive risk model____ choose outcome}
+# choose different outcomes
+# choose different datasets (1.total 2.data devided by risk number)
+```
+
+```{r Competitive risk model}
+#install.packages("glue")
+library(cmprsk)
+library(riskRegression)
+library(pec)
+library(glue)
+#install.packages("autoReg")
+library(autoReg)
+library(flextable)
+
+# CVD
+tab <- glm(event~age_group+sex+TDI+ethnicity+education+income+family_history_CVD+CVH_level,data=data_cmprsk,family="binomial")
+mul3 <- crrFormula(time+status~age_group+sex+TDI+ethnicity+education+income+family_history_CVD+CVH_level,data=data_cmprsk)
+autoReg(tab,uni=F,mul=F)%>%
+  addFitSummary(mul3,"HR (competing risks multivariable)") %>% 
+  myft()
+t <- autoReg(tab, uni = FALSE, mul = FALSE) %>%
+    addFitSummary(mul3, "HR (competing risks multivariable)") %>%
+    myft()
+# save data
+
+
+
+tab <- glm(event~age_group+sex+TDI+ethnicity+education+income+family_history_CVD+physical_activity_score+alcohol_score+smoke_score+HDI_score+sleep_score+BMI_score+BL_score+BG_score+BP_score+sedentary_score,data=data_cmprsk,family="binomial")
+
+mul3 <- crrFormula(time+status~age_group+sex+TDI+ethnicity+education+income+family_history_CVD+physical_activity_score+alcohol_score+smoke_score+HDI_score+sleep_score+BMI_score+BL_score+BG_score+BP_score+sedentary_score,data=data_cmprsk)
+
+autoReg(tab,uni=F,mul=F)%>%
+  addFitSummary(mul3,"HR (competing risks multivariable)") %>% 
+  myft()
+t <- autoReg(tab, uni = FALSE, mul = FALSE) %>%
+    addFitSummary(mul3, "HR (competing risks multivariable)") %>%
+    myft()
+# save file
+
+```
+
+
+
+```{r panel_data_function}
+fn_panel_data <- function(df, disease_incident_age) {
+  # df <- df %>% 
+  # filter(df[[disease_incident_age]] != age_at_death)
+  len <- length(df$eid)
+
+  data_f1 <- data.frame(matrix(nrow = len, ncol = 0))
+  data_f1$eid <- df$eid
+  data_f1$state <- 1
+  data_f1$age <- df$age_first_assessment
+  data_f1$bsline <- 1
+  df$CVD_incidence_age
+  
+  
+  
+  data_f2 <- data.frame(matrix(nrow = len, ncol = 0))
+  data_f2$eid <- df$eid
+  data_f2$state <- 2
+  data_f2$age <- pmax(df[[disease_incident_age]], na.rm = TRUE)
+  data_f2$age <- ifelse(is.na(data_f2$age), 0, data_f2$age)
+  data_f2$bsline <- 0
+  data_f2 <- data_f2[data_f2$age > 0, ]
+  
+  
+  
+  data_f3 <- data.frame(matrix(nrow = len, ncol = 0))
+  data_f3$eid <- df$eid
+  data_f3$state <- 3
+  data_f3$age <- df$age_at_death
+  data_f3$age <- ifelse(is.na(data_f3$age), 0, data_f3$age)
+  data_f3$bsline <- 0
+  data_f3 <- data_f3[data_f3$age > 0, ]
+  
+  
+  
+  data_f <- rbind(data_f1, data_f2, data_f3)
+  data_f4 <- tally(group_by(data_f, eid))
+  data_f4 <- data_f4[data_f4$n == 1, ]
+  data_f4$state <- 1 # censoring
+  data_f4 <- inner_join(data_f4, df[, c("eid", "age_censoring")], by = "eid")
+  data_f4$bsline <- 0
+  names(data_f4)[names(data_f4) == "age_censoring"] <- "age"
+  data_f4 <- data_f4[, c("eid", "state", "age", "bsline")]
+  
+  
+  data_f <- rbind(data_f1, data_f2, data_f3, data_f4)
+  
+  return(data_f)
+}
+```
+
+
+```{r}
+data_f <- fn_panel_data(data, "CVD_incidence_age")
+
+
+data_tmp <- data[, !names(data) %in% "age"]
+data_msm <- left_join(data_f, data_tmp, by = c("eid"))
+data_msm <- data_msm[order(data_msm$eid, data_msm$age, data_msm$bsline),]
+
+# set q
+# q <- 
+Q <- rbind(c(0,q,q), c(0,0,q),c(0,0,0))
+
+# set s
+s_num <- 2000
+```
+
+
+```{r Life expectancy (group by CVH level and gender)}
+table(data_msm$CVH_level)
+model_CVH_level <- msm(state~age, subject=eid, data=data_msm, center=FALSE, qmatrix=Q, deathexact=TRUE, method="BFGS", control=list(reltol=1e-16), 
+covariates = ~ age+sex+CVH_level1+CVH_level2)
+# summary(model_CVH_level)
+data_msm$CVH_level
+### To calculate LEs for each specified CVH level
+sddata <- data_msm[data_msm$state%in%c(1,2),]
+ 
+ages <- c(50, 60, 70)  
+sexs <- c(0, 1)
+dummy_levels <- c(0, 1)  
+probs <- c(.025, .5, .975)  
+L_age <- length(ages)  
+L_sex <- length(sexs)  
+L_dummy <- length(dummy_levels)  
+
+LEs_CVH_level <- array(NA, c(L_age, L_sex, L_dummy, L_dummy, 7,6))  
+# Estimate LEs for each specified age, sex, and CVH level, and store the results
+for (a in seq_along(ages)) {  
+  for (s in seq_along(sexs)) {  
+    for (h in 1:L_dummy) {  
+      for (i in 1:L_dummy) {  
+        age <- ages[a]  
+        sex <- sexs[s]  
+        CVH_level1 <- dummy_levels[h]  
+        CVH_level2 <- dummy_levels[i]  
+        cat(sprintf("Calculating LEs for age = %d, sex = %d, CVH level1 = %d, CVH level2 = %d\n", age, sex, CVH_level1, CVH_level2))
+        results <- elect(model_CVH_level, b.covariates = list(age = age, sex = sex, CVH_level1 = CVH_level1, CVH_level2 = CVH_level2),  
+                         statedistdata = sddata, h = 0.1, setseed = 1234, age.max = 110, S = s_num)
+      
+        summary.elect(results, probs = probs, digits = 3, print = TRUE)
+        for (j in 1:7) {  
+          for (k in 1:length(probs)) {  
+            LEs_CVH_level[a, s, h, i, j, k] <- quantile(results$sim[, j], probs = probs[k])  
+          }  
+          LEs_CVH_level[a, s, h, i, j, 4] <- results$pnt[j] 
+          LEs_CVH_level[a, s, h, i, j, 5] <- mean(results$sim[, j])  
+          LEs_CVH_level[a, s, h, i, j, 6] <- sd(results$sim[, j]) / sqrt(nrow(results$sim))
+        }  
+      }  
+    }  
+  }  
+}
+ 
+
+# save data
+```
+
+```{r Life expectancy (group by CVH level)}
+table(data_msm$CVH_level)
+model_CVH_level <- msm(state~age, subject=eid, data=data_msm, center=FALSE, qmatrix=Q, deathexact=TRUE, method="BFGS", control=list(reltol=1e-16), 
+covariates = ~ age+CVH_level1+CVH_level2)
+# summary(model_CVH_level)
+data_msm$CVH_level
+### To calculate LEs for each specified CVH level
+sddata <- data_msm[data_msm$state%in%c(1,2),]
+
+ages <- c(50, 60, 70)  
+# sexs <- c(0, 1)
+dummy_levels <- c(0, 1)  
+probs <- c(.025, .5, .975)  
+L_age <- length(ages)  
+# L_sex <- length(sexs)  
+L_dummy <- length(dummy_levels)  
+
+LEs_CVH_level <- array(NA, c(L_age, L_dummy, L_dummy, 7,6))  
+# Estimate LEs for each specified age, sex, and CVH level, and store the results
+for (a in seq_along(ages)) {  
+  # for (s in seq_along(sexs)) {  
+    for (h in 1:L_dummy) {  
+      for (i in 1:L_dummy) {  
+        age <- ages[a]  
+        # sex <- sexs[s]  
+        CVH_level1 <- dummy_levels[h]  
+        CVH_level2 <- dummy_levels[i]  
+        cat(sprintf("Calculating LEs for age = %d,CVH level1 = %d, CVH level2 = %d\n", age, CVH_level1, CVH_level2))
+        results <- elect(model_CVH_level, b.covariates = list(age = age, CVH_level1 = CVH_level1, CVH_level2 = CVH_level2),  
+                         statedistdata = sddata, h = 0.1, setseed = 1234, age.max = 110, S = s_num)
+        
+        summary.elect(results, probs = probs, digits = 3, print = TRUE)
+        for (j in 1:7) {  
+          for (k in 1:length(probs)) {  
+            LEs_CVH_level[a, h, i, j, k] <- quantile(results$sim[, j], probs = probs[k])  
+          }  
+          LEs_CVH_level[a, h, i, j, 4] <- results$pnt[j] 
+          LEs_CVH_level[a, h, i, j, 5] <- mean(results$sim[, j])  
+          LEs_CVH_level[a, h, i, j, 6] <- sd(results$sim[, j]) / sqrt(nrow(results$sim)) 
+        # }  
+      }  
+    }  
+  }  
+}
+ 
+# save data
+```
+
+```{r Life expectancy (group by CVH level and risk number}
+data_msm$Tra_num_sub
+table(data_msm$CVH_level)
+model_CVH_level <- msm(state~age, subject=eid, data=data_msm, center=FALSE, qmatrix=Q, deathexact=TRUE, method="BFGS", control=list(reltol=1e-4), 
+covariates = ~ age+Tra_num_sub+CVH_level1+CVH_level2)
+# summary(model_CVH_level)
+data_msm$CVH_level
+### To calculate LEs for each specified CVH level
+sddata <- data_msm[data_msm$state%in%c(1,2),]
+
+ages <- c(50, 60, 70)  
+Tra_num_subs <- c(0, 1)
+dummy_levels <- c(0, 1)  
+probs <- c(.025, .5, .975)  
+L_age <- length(ages)  
+L_Tra_num_sub <- length(Tra_num_subs)  
+L_dummy <- length(dummy_levels)  
+
+LEs_CVH_level <- array(NA, c(L_age, L_Tra_num_sub, L_dummy, L_dummy, 7,6))  
+# Estimate LEs for each specified age, Tra_num_sub, and CVH level, and store the results
+for (a in seq_along(ages)) {  
+  for (s in seq_along(Tra_num_subs)) {  
+    for (h in 1:L_dummy) {  
+      for (i in 1:L_dummy) {  
+        age <- ages[a]  
+        Tra_num_sub <- Tra_num_subs[s]  
+        CVH_level1 <- dummy_levels[h]  
+        CVH_level2 <- dummy_levels[i]  
+        cat(sprintf("Calculating LEs for age = %d, Tra_num_sub = %d, CVH level1 = %d, CVH level2 = %d\n", age, Tra_num_sub, CVH_level1, CVH_level2))
+        results <- elect(model_CVH_level, b.covariates = list(age = age, Tra_num_sub = Tra_num_sub, CVH_level1 = CVH_level1, CVH_level2 = CVH_level2),  
+                         statedistdata = sddata, h = 0.1, setseed = 1234, age.max = 110, S = s_num)
+        
+        summary.elect(results, probs = probs, digits = 3, print = TRUE)
+        for (j in 1:7) {  
+          for (k in 1:length(probs)) {  
+            LEs_CVH_level[a, s, h, i, j, k] <- quantile(results$sim[, j], probs = probs[k])  
+          }  
+          LEs_CVH_level[a, s, h, i, j, 4] <- results$pnt[j] 
+          LEs_CVH_level[a, s, h, i, j, 5] <- mean(results$sim[, j])  
+          LEs_CVH_level[a, s, h, i, j, 6] <- sd(results$sim[, j]) / sqrt(nrow(results$sim)) 
+        }  
+      }  
+    }  
+  }  
+}
+ 
+
+# save data
+```
+
+```{r Life expectancy   group by singal metrix}
+model_PA_level <- msm(state~age, subject=eid, data=data_msm, center=FALSE, qmatrix=Q, deathexact=TRUE, method="BFGS", control=list(reltol=1e-16), 
+covariates = ~ age+sex+PA_level1+PA_level2)
+
+model_sedentary_level <- msm(state~age, subject=eid, data=data_msm, center=FALSE, qmatrix=Q, deathexact=TRUE, method="BFGS", control=list(reltol=1e-16), 
+covariates = ~ age+sex+sedentary_level1+sedentary_level2)
+
+model_alcohol_level <- msm(state~age, subject=eid, data=data_msm, center=FALSE, qmatrix=Q, deathexact=TRUE, method="BFGS", control=list(reltol=1e-16), 
+covariates = ~ age+sex+alcohol_level1+alcohol_level2)
+
+model_smoke_level <- msm(state~age, subject=eid, data=data_msm, center=FALSE, qmatrix=Q, deathexact=TRUE, method="BFGS", control=list(reltol=1e-16), 
+covariates = ~ age+sex+smoke_level1+smoke_level2)
+
+model_HDI_level <- msm(state~age, subject=eid, data=data_msm, center=FALSE, qmatrix=Q, deathexact=TRUE, method="BFGS", control=list(reltol=1e-16), 
+covariates = ~ age+sex+HDI_level1+HDI_level2)
+
+model_BMI_level <- msm(state~age, subject=eid, data=data_msm, center=FALSE, qmatrix=Q, deathexact=TRUE, method="BFGS", control=list(reltol=1e-16), 
+covariates = ~ age+sex+BMI_level1+BMI_level2)
+
+model_BL_level <- msm(state~age, subject=eid, data=data_msm, center=FALSE, qmatrix=Q, deathexact=TRUE, method="BFGS", control=list(reltol=1e-16), 
+covariates = ~ age+sex+BL_level1+BL_level2)
+
+model_BG_level <- msm(state~age, subject=eid, data=data_msm, center=FALSE, qmatrix=Q, deathexact=TRUE, method="BFGS", control=list(reltol=1e-16), 
+covariates = ~ age+sex+BG_level1+BG_level2)
+
+model_sleep_level <- msm(state~age, subject=eid, data=data_msm, center=FALSE, qmatrix=Q, deathexact=TRUE, method="BFGS", control=list(reltol=1e-16), 
+covariates = ~ age+sex+sleep_level1+sleep_level2)
+
+model_BP_level <- msm(state~age, subject=eid, data=data_msm, center=FALSE, qmatrix=Q, deathexact=TRUE, method="BFGS", control=list(reltol=1e-16), 
+covariates = ~ age+sex+BP_level1+BP_level2)
+
+model_PA_level
+model_sedentary_level
+model_alcohol_level
+model_smoke_level
+model_HDI_level
+model_BMI_level
+model_BL_level
+model_BG_level
+model_sleep_level
+model_BP_level
+### To calculate LEs for each specified CVH level
+sddata <- data_msm[data_msm$state%in%c(1,2),]
+
+sexs <- c(0, 1)  
+dummy_levels <- c(0, 1)  
+probs <- c(.025, .5, .975)  
+L_sex <- length(sexs)  
+L_dummy <- length(dummy_levels)
+
+## PA_level
+# Initialize a vector to store the estimated LEs  
+LEs_PA_level <- array(NA, c(L_sex, L_dummy, L_dummy, 7, 6))  
+# Estimate LEs for each specified sex, and CVH level, and store the results  
+for (s in seq_along(sexs)) {
+  for (h in 1:L_dummy) {
+    for (i in 1:L_dummy) {
+        sex <- sexs[s]
+        PA_level1 <- dummy_levels[h]
+        PA_level2 <- dummy_levels[i]
+        cat(sprintf("Calculating LEs for sex = %d, PA_level1 = %d, PA_level2 = %d\n", sex, PA_level1, PA_level2))
+        results <- elect(model_PA_level, b.covariates = list(age=50, sex=sex, PA_level1=PA_level1, PA_level2=PA_level2),  
+                         statedistdata=sddata, h=0.1, setseed=1234, age.max=110, S = s_num)
+        
+        summary.elect(results, probs = probs, digits = 3, print = TRUE)
+        for (j in 1:7) {  
+          for (k in 1:length(probs)) {  
+            LEs_PA_level[s, h, i, j, k] <- quantile(results$sim[, j], probs = probs[k])  
+          }  
+          LEs_PA_level[s, h, i, j, 4] <- results$pnt[j] 
+          LEs_PA_level[s, h, i, j, 5] <- mean(results$sim[, j])  
+          LEs_PA_level[s, h, i, j, 6] <- sd(results$sim[, j]) / sqrt(nrow(results$sim))
+        }  
+      }  
+    }  
+}
+
+
+## sedentary_level
+# Initialize a vector to store the estimated LEs  
+LEs_sedentary_level <- array(NA, c(L_sex, L_dummy, L_dummy, 7, 6))  
+# Estimate LEs for each specified sex, and CVH level, and store the results  
+for (s in seq_along(sexs)) {
+  for (h in 1:L_dummy) {
+    for (i in 1:L_dummy) {
+        sex <- sexs[s]
+        sedentary_level1 <- dummy_levels[h]
+        sedentary_level2 <- dummy_levels[i]
+        cat(sprintf("Calculating LEs for sex = %d, sedentary_level1 = %d, sedentary_level2 = %d\n", sex, sedentary_level1, sedentary_level2))
+        results <- elect(model_sedentary_level, b.covariates = list(age=50, sex=sex, sedentary_level1=sedentary_level1, sedentary_level2=sedentary_level2),  
+                         statedistdata=sddata, h=0.1, setseed=1234, age.max=110, S = s_num)
+        
+        summary.elect(results, probs = probs, digits = 3, print = TRUE)
+        for (j in 1:7) {  
+          for (k in 1:length(probs)) {  
+            LEs_sedentary_level[s, h, i, j, k] <- quantile(results$sim[, j], probs = probs[k]) 
+          }  
+          LEs_sedentary_level[s, h, i, j, 4] <- results$pnt[j] 
+          LEs_sedentary_level[s, h, i, j, 5] <- mean(results$sim[, j])  
+          LEs_sedentary_level[s, h, i, j, 6] <- sd(results$sim[, j]) / sqrt(nrow(results$sim)) 
+        }  
+      }  
+    }  
+  }
+
+## alcohol_level
+# Initialize a vector to store the estimated LEs  
+LEs_alcohol_level <- array(NA, c(L_sex, L_dummy, L_dummy, 7, 6))  
+# Estimate LEs for each specified sex, and CVH level, and store the results  
+for (s in seq_along(sexs)) {
+  for (h in 1:L_dummy) {
+    for (i in 1:L_dummy) {
+        sex <- sexs[s]
+        alcohol_level1 <- dummy_levels[h]
+        alcohol_level2 <- dummy_levels[i]
+        cat(sprintf("Calculating LEs for sex = %d, alcohol_level1 = %d, alcohol_level2 = %d\n", sex, alcohol_level1, alcohol_level2))
+        results <- elect(model_alcohol_level, b.covariates = list(age=50, sex=sex, alcohol_level1=alcohol_level1, alcohol_level2=alcohol_level2),  
+                         statedistdata=sddata, h=0.1, setseed=1234, age.max=110, S = s_num)
+        
+        summary.elect(results, probs = probs, digits = 3, print = TRUE)  
+        for (j in 1:7) {  
+          for (k in 1:length(probs)) {  
+            LEs_alcohol_level[s, h, i, j, k] <- quantile(results$sim[, j], probs = probs[k]) 
+          }  
+          LEs_alcohol_level[s, h, i, j, 4] <- results$pnt[j] 
+          LEs_alcohol_level[s, h, i, j, 5] <- mean(results$sim[, j])  # 
+          LEs_alcohol_level[s, h, i, j, 6] <- sd(results$sim[, j]) / sqrt(nrow(results$sim)) #
+        }  
+      }  
+    }  
+}
+
+
+## smoke_level
+# Initialize a vector to store the estimated LEs  
+LEs_smoke_level <- array(NA, c(L_sex, L_dummy, L_dummy, 7, 6))  
+# Estimate LEs for each specified sex, and CVH level, and store the results  
+for (s in seq_along(sexs)) {
+  for (h in 1:L_dummy) {
+    for (i in 1:L_dummy) {
+        sex <- sexs[s]
+        smoke_level1 <- dummy_levels[h]
+        smoke_level2 <- dummy_levels[i]
+        cat(sprintf("Calculating LEs for sex = %d, smoke_level1 = %d, smoke_level2 = %d\n", sex, smoke_level1, smoke_level2))
+        results <- elect(model_smoke_level, b.covariates = list(age=50, sex=sex, smoke_level1=smoke_level1, smoke_level2=smoke_level2),  
+                         statedistdata=sddata, h=0.1, setseed=1234, age.max=110, S = s_num)
+        
+        summary.elect(results, probs = probs, digits = 3, print = TRUE)
+        for (j in 1:7) {  
+          for (k in 1:length(probs)) {  
+            LEs_smoke_level[s, h, i, j, k] <- quantile(results$sim[, j], probs = probs[k]) 
+          } 
+          LEs_smoke_level[s, h, i, j, 4] <- results$pnt[j] # 
+          LEs_smoke_level[s, h, i, j, 5] <- mean(results$sim[, j])  # 
+          LEs_smoke_level[s, h, i, j, 6] <- sd(results$sim[, j]) / sqrt(nrow(results$sim)) #
+        }  
+      }  
+    }  
+  }
+
+## HDI_level
+# Initialize a vector to store the estimated LEs  
+LEs_HDI_level <- array(NA, c(L_sex, L_dummy, L_dummy, 7, 6))  
+# Estimate LEs for each specified sex, and CVH level, and store the results  
+for (s in seq_along(sexs)) {
+  for (h in 1:L_dummy) {
+    for (i in 1:L_dummy) {
+        sex <- sexs[s]
+        HDI_level1 <- dummy_levels[h]
+        HDI_level2 <- dummy_levels[i]
+        cat(sprintf("Calculating LEs for sex = %d, HDI_level1 = %d, HDI_level2 = %d\n", sex, HDI_level1, HDI_level2))
+        results <- elect(model_HDI_level, b.covariates = list(age=50, sex=sex, HDI_level1=HDI_level1, HDI_level2=HDI_level2),  
+                         statedistdata=sddata, h=0.1, setseed=1234, age.max=110, S = s_num)
+        
+        summary.elect(results, probs = probs, digits = 3, print = TRUE)
+        for (j in 1:7) {  
+          for (k in 1:length(probs)) {  
+            LEs_HDI_level[s, h, i, j, k] <- quantile(results$sim[, j], probs = probs[k]) 
+          } 
+          LEs_HDI_level[s, h, i, j, 4] <- results$pnt[j] 
+          LEs_HDI_level[s, h, i, j, 5] <- mean(results$sim[, j])  
+          LEs_HDI_level[s, h, i, j, 6] <- sd(results$sim[, j]) / sqrt(nrow(results$sim)) 
+        }  
+      }  
+    }  
+}
+
+
+## sleep_level
+# Initialize a vector to store the estimated LEs  
+LEs_sleep_level <- array(NA, c(L_sex, L_dummy, L_dummy, 7, 6))  
+# Estimate LEs for each specified sex, and CVH level, and store the results  
+for (s in seq_along(sexs)) {
+  for (h in 1:L_dummy) {
+    for (i in 1:L_dummy) {
+        sex <- sexs[s]
+        sleep_level1 <- dummy_levels[h]
+        sleep_level2 <- dummy_levels[i]
+        cat(sprintf("Calculating LEs for sex = %d, sleep_level1 = %d, sleep_level2 = %d\n", sex, sleep_level1, sleep_level2))
+        results <- elect(model_sleep_level, b.covariates = list(age=50, sex=sex, sleep_level1=sleep_level1, sleep_level2=sleep_level2),  
+                         statedistdata=sddata, h=0.1, setseed=1234, age.max=110, S = s_num)
+        
+        summary.elect(results, probs = probs, digits = 3, print = TRUE)
+        for (j in 1:7) {  
+          for (k in 1:length(probs)) {  
+            LEs_sleep_level[s, h, i, j, k] <- quantile(results$sim[, j], probs = probs[k])
+          }  
+          LEs_sleep_level[s, h, i, j, 4] <- results$pnt[j] #
+          LEs_sleep_level[s, h, i, j, 5] <- mean(results$sim[, j])  
+          LEs_sleep_level[s, h, i, j, 6] <- sd(results$sim[, j]) / sqrt(nrow(results$sim))
+        }  
+      }  
+    }  
+  }
+
+## BMI_level
+# Initialize a vector to store the estimated LEs  
+LEs_BMI_level <- array(NA, c(L_sex, L_dummy, L_dummy, 7, 6))  
+# Estimate LEs for each specified sex, and CVH level, and store the results  
+for (s in seq_along(sexs)) {
+  for (h in 1:L_dummy) {
+    for (i in 1:L_dummy) {
+        sex <- sexs[s]
+        BMI_level1 <- dummy_levels[h]
+        BMI_level2 <- dummy_levels[i]
+        cat(sprintf("Calculating LEs for sex = %d, BMI_level1 = %d, BMI_level2 = %d\n", sex, BMI_level1, BMI_level2))
+        results <- elect(model_BMI_level, b.covariates = list(age=50, sex=sex, BMI_level1=BMI_level1, BMI_level2=BMI_level2),  
+                         statedistdata=sddata, h=0.1, setseed=1234, age.max=110, S = s_num)
+        
+        summary.elect(results, probs = probs, digits = 3, print = TRUE)
+        for (j in 1:7) {  
+          for (k in 1:length(probs)) {  
+            LEs_BMI_level[s, h, i, j, k] <- quantile(results$sim[, j], probs = probs[k])
+          }  
+          LEs_BMI_level[s, h, i, j, 4] <- results$pnt[j] 
+          LEs_BMI_level[s, h, i, j, 5] <- mean(results$sim[, j])  
+          LEs_BMI_level[s, h, i, j, 6] <- sd(results$sim[, j]) / sqrt(nrow(results$sim))
+        }  
+      }  
+    }  
+}
+
+
+## BL_level
+# Initialize a vector to store the estimated LEs  
+LEs_BL_level <- array(NA, c(L_sex, L_dummy, L_dummy, 7, 6))  
+# Estimate LEs for each specified sex, and CVH level, and store the results  
+for (s in seq_along(sexs)) {
+  for (h in 1:L_dummy) {
+    for (i in 1:L_dummy) {
+        sex <- sexs[s]
+        BL_level1 <- dummy_levels[h]
+        BL_level2 <- dummy_levels[i]
+        cat(sprintf("Calculating LEs for sex = %d, BL_level1 = %d, BL_level2 = %d\n", sex, BL_level1, BL_level2))
+        results <- elect(model_BL_level, b.covariates = list(age=50, sex=sex, BL_level1=BL_level1, BL_level2=BL_level2),  
+                         statedistdata=sddata, h=0.1, setseed=1234, age.max=110, S = s_num)
+        
+        summary.elect(results, probs = probs, digits = 3, print = TRUE)
+        for (j in 1:7) {  
+          for (k in 1:length(probs)) {  
+            LEs_BL_level[s, h, i, j, k] <- quantile(results$sim[, j], probs = probs[k])
+          }  
+          LEs_BL_level[s, h, i, j, 4] <- results$pnt[j] 
+          LEs_BL_level[s, h, i, j, 5] <- mean(results$sim[, j])  
+          LEs_BL_level[s, h, i, j, 6] <- sd(results$sim[, j]) / sqrt(nrow(results$sim))
+        }  
+      }  
+    }  
+  }
+
+## BG_level
+# Initialize a vector to store the estimated LEs  
+LEs_BG_level <- array(NA, c(L_sex, L_dummy, L_dummy, 7, 6))  
+# Estimate LEs for each specified sex, and CVH level, and store the results  
+for (s in seq_along(sexs)) {
+  for (h in 1:L_dummy) {
+    for (i in 1:L_dummy) {
+        sex <- sexs[s]
+        BG_level1 <- dummy_levels[h]
+        BG_level2 <- dummy_levels[i]
+        cat(sprintf("Calculating LEs for sex = %d, BG_level1 = %d, BG_level2 = %d\n", sex, BG_level1, BG_level2))
+        results <- elect(model_BG_level, b.covariates = list(age=50, sex=sex, BG_level1=BG_level1, BG_level2=BG_level2),  
+                         statedistdata=sddata, h=0.1, setseed=1234, age.max=110, S = s_num)
+        
+        summary.elect(results, probs = probs, digits = 3, print = TRUE)
+        for (j in 1:7) {  
+          for (k in 1:length(probs)) {  
+            LEs_BG_level[s, h, i, j, k] <- quantile(results$sim[, j], probs = probs[k])
+          }  
+          LEs_BG_level[s, h, i, j, 4] <- results$pnt[j] 
+          LEs_BG_level[s, h, i, j, 5] <- mean(results$sim[, j])  
+          LEs_BG_level[s, h, i, j, 6] <- sd(results$sim[, j]) / sqrt(nrow(results$sim))
+        }  
+      }  
+    }  
+}
+
+
+## BP_level
+# Initialize a vector to store the estimated LEs  
+LEs_BP_level <- array(NA, c(L_sex, L_dummy, L_dummy, 7, 6))  
+# Estimate LEs for each specified sex, and CVH level, and store the results  
+for (s in seq_along(sexs)) {
+  for (h in 1:L_dummy) {
+    for (i in 1:L_dummy) {
+        sex <- sexs[s]
+        BP_level1 <- dummy_levels[h]
+        BP_level2 <- dummy_levels[i]
+        cat(sprintf("Calculating LEs for sex = %d, BP_level1 = %d, BP_level2 = %d\n", sex, BP_level1, BP_level2))
+        results <- elect(model_BP_level, b.covariates = list(age=50, sex=sex, BP_level1=BP_level1, BP_level2=BP_level2),  
+                         statedistdata=sddata, h=0.1, setseed=1234, age.max=110, S = s_num)
+        
+        summary.elect(results, probs = probs, digits = 3, print = TRUE)
+        for (j in 1:7) {  
+          for (k in 1:length(probs)) {  
+            LEs_BP_level[s, h, i, j, k] <- quantile(results$sim[, j], probs = probs[k])
+          }  
+          LEs_BP_level[s, h, i, j, 4] <- results$pnt[j] 
+          LEs_BP_level[s, h, i, j, 5] <- mean(results$sim[, j])  
+          LEs_BP_level[s, h, i, j, 6] <- sd(results$sim[, j]) / sqrt(nrow(results$sim))
+        }  
+      }  
+    }  
+  }
+
+# save data
+```
+
+
+```{r Life expectancy form age at 50-100. group by CVH level and risk number}
+model <- msm(state~age, subject=eid, data=data_msm,
+center=FALSE, qmatrix=Q, deathexact=TRUE, method="BFGS", control=list(reltol=1e-16), covariates = ~ age+Tra_num_sub+CVH_level)
+# table(data_msm$CVH_level)
+model
+
+
+sddata <- data_msm[data_msm$state%in%c(1,2),]
+age.range <- seq(from=40, to=100, by=5)  # ages from 50 to 100 in steps of 5
+probs<-c(.025,.5,.975)
+L<-length(age.range)
+# Initialize a vector to store the estimated LEs
+LEs1<-array(NA,c(L,7,6))
+# Estimate LEs for each specified age and store the results
+for(i in 1:L){
+  age <- age.range[i]
+  cat("Running simulation for age",age,"\n")
+  results <- elect(model, b.covariates = list(age=age, Tra_num_sub=0, CVH_level=1),   
+                   statedistdata = sddata, h = 0.1, setseed = 1234,   
+                   age.max = 110, S = s_num)
+  
+  summary.elect(results, probs = probs, digits = 3, print = TRUE)
+  for(j in 1:7){
+    for(k in 1:length(probs)){
+      LEs1[i,j,k]<-quantile(results$sim[,j],probs=probs[k])
+    } 
+    LEs1[i, j, 4] <- results$pnt[j] 
+    LEs1[i, j, 5] <- mean(results$sim[, j])  
+    LEs1[i, j, 6] <- sd(results$sim[, j]) / sqrt(nrow(results$sim))
+  }
+}
+# Output estimated life expectancies  
+print(LEs1)
+
+
+# Initialize a vector to store the estimated LEs
+LEs2<-array(NA,c(L,7,6))
+# Estimate LEs for each specified age and store the results
+for(i in 1:L){
+  age <- age.range[i]
+  cat("Running simulation for age",age,"\n")
+  results <- elect(model, b.covariates = list(age=age, Tra_num_sub=0, CVH_level=2),   
+                   statedistdata = sddata, h = 0.1, setseed = 1234,   
+                   age.max = 110, S = s_num)
+  
+  summary.elect(results, probs = probs, digits = 3, print = TRUE)
+  for(j in 1:7){
+    for(k in 1:length(probs)){
+      LEs2[i,j,k]<-quantile(results$sim[,j],probs=probs[k])
+    } 
+    LEs2[i, j, 4] <- results$pnt[j] 
+    LEs2[i, j, 5] <- mean(results$sim[, j])  
+    LEs2[i, j, 6] <- sd(results$sim[, j]) / sqrt(nrow(results$sim))
+  }
+}
+# Output estimated life expectancies  
+print(LEs2)
+
+
+# Initialize a vector to store the estimated LEs
+LEs3<-array(NA,c(L,7,6))
+# Estimate LEs for each specified age and store the results
+for(i in 1:L){
+  age <- age.range[i]
+  cat("Running simulation for age",age,"\n")
+  results <- elect(model, b.covariates = list(age=age, Tra_num_sub=0, CVH_level=3),   
+                   statedistdata = sddata, h = 0.1, setseed = 1234,   
+                   age.max = 110, S = s_num)
+  
+  summary.elect(results, probs = probs, digits = 3, print = TRUE)
+  for(j in 1:7){
+    for(k in 1:length(probs)){
+      LEs3[i,j,k]<-quantile(results$sim[,j],probs=probs[k])
+    }
+    LEs3[i, j, 4] <- results$pnt[j] 
+    LEs3[i, j, 5] <- mean(results$sim[, j])  
+    LEs3[i, j, 6] <- sd(results$sim[, j]) / sqrt(nrow(results$sim))
+  }
+}
+# Output estimated life expectancies  
+print(LEs3)
+
+# save data
+```
+
+``` {r subgroup analysis function}
+# install.packages("jstable")
+# install.packages("forestploter")
+# library(readr)
+# library(forestploter)
+# library(grid)
+# library(dplyr)
+library(jstable)
+# library(Publish)
+
+coxph_sub <- function(data, output_dir) {
+  # library(dplyr)
+  library(survival)
+  library(forestplot)
+  
+  data <- data %>%
+    mutate(
+      age_group = case_when(
+      age < 60 ~ "<60 years", # Reference
+      age >= 60 ~ "≥60 years"),
+    age_group = factor(age_group, levels = c("<60 years", "≥60 years")),
+    sex = factor(sex, levels = c(1,0), labels = c("Male", "Female")),
+    TDI = factor(TDI_sub, levels = c(0,1), labels = c("Above median", "Others")),
+    ethnicity = case_when(
+      ethnicity_cat == "White" ~ "White",
+      ethnicity_cat == "Asian" | ethnicity_cat == "Black" | ethnicity_cat == "Mixed" | ethnicity_cat == "Other ethnicity" ~ "Non-white"),
+    ethnicity = factor(ethnicity, levels = c("Non-white", "White")),
+    education = factor(education_sub, levels = c(0,1), labels = c("Low education", "Others")),
+    income = factor(income_sub, levels = c(0,1), labels = c("<31,000£", "Others")),
+    # morbidity_sub = factor(morbidity_sub, levels = c(0,1), labels = c("Above median", "Others")),
+    Tra_num = factor(Tra_num_sub, levels = c(0,1), labels = c("number1-2", "number3-5")),
+    family_history = factor(family_history_CVD, levels = c(0,1), labels = c("No", "Yes")))
+    )
+  
+  res <- TableSubgroupMultiCox(
+    formula = Surv(time, status) ~ CVH_level,
+    var_subgroups = c("age_group", "sex", "TDI", "education","ethnicity", "income","Tra_num", "family_history"),
+    var_cov = c("age", "sex", "TDI", "education","ethnicity", "income","Tra_num", "family_history"),
+    data = data,
+    decimal.hr = 2,
+    decimal.percent = 1,
+    decimal.pvalue = 3,
+    line = F
+  )
+  
+  print(res)
+  write.csv(res, file.path(output_dir, 'subgroup_analysis_results.csv'), row.names = FALSE)
+  
+  res$`P value` <- sapply(res$`P value`, function(x) {
+    if (is.numeric(x)) {
+      return(x)
+    } else if (is.character(x)) {
+      return(as.numeric(x))
+    } else if (is.list(x)) {
+      return(as.numeric(x[[1]]))
+    } else {
+      return(NA)
+    }
+  })
+}
+
+```
+
+
+```{r subgroup analysis}
+data <- data %>%
+  mutate(education_sub = case_when(
+    education %in% c("5", "6", "-7") ~ 0,
+    education %in% c("1", "2", "3", "4") ~ 1,
+    TRUE ~ NA_real_
+  ))
+
+data <- data %>%
+  mutate(income_sub = case_when(
+    income %in% c("1", "2") ~ 0,
+    income %in% c("3", "4", "5") ~ 1,
+    TRUE ~ NA_real_
+  ))
+
+TDI_median <- median(data$TDI, na.rm = TRUE)
+data$TDI_sub <-
+  ifelse(data$TDI>TDI_median,0,ifelse(data$TDI<=TDI_median,1,NA))
+
+data <- data %>% 
+  mutate(Tra_num_sub = case_when(
+    Tra_num <=2 ~ 0,
+    Tra_num >2 ~ 1,
+    TRUE ~ NA_real_
+  ))
+
+
+windows()
+data  <- data
+data$age <- data$age_first_assessment
+names(data)[names(data) == "survival_time"] <- "time"
+names(data)[names(data) == "death"] <- "status"
+coxph_sub(data, "output_dir")
+
+data  <- data
+data$age <- data$age_first_assessment
+names(data)[names(data) == "survival_time_CVD"] <- "time"
+names(data)[names(data) == "CVD_incidence"] <- "status"
+coxph_sub(data, "output_dir")
+
+data  <- data
+data$age <- data$age_first_assessment
+names(data)[names(data) == "survival_time"] <- "time"
+names(data)[names(data) == "CVD_mortality"] <- "status"
+coxph_sub(data, "output_dir")
+```
